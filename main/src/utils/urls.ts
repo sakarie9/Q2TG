@@ -104,28 +104,52 @@ export function isContainsUrl(msg: string): boolean {
   return msg.includes('https://') || msg.includes('http://');
 }
 
-/**
- * 将 b23.tv 短链接转换为 bilibili BV 链接
- * @param url b23.tv 链接
- * @returns bilibili.com/video/BV... 链接，如果转换失败则返回原链接
- */
-export async function convertB23ToBv(url: string): Promise<string> {
+/** Bilibili 短链接域名：旧版 b23.tv 与新版 bili2233.cn */
+const BILIBILI_SHORT_HOSTS = ['b23.tv', 'bili2233.cn'];
+
+/** 判断是否为 Bilibili 短链接（b23.tv / bili2233.cn） */
+export function isBilibiliShortUrl(url: string): boolean {
   try {
-    const res = await axios.head(url, {
-      maxRedirects: 0,
-      validateStatus: (status) => status === 302,
-      httpsAgent,
-    });
-    const location = res.headers.location;
-    if (location && location.includes('bilibili.com/video/')) {
-      // 提取 BV 链接部分，只保留 https://www.bilibili.com/video/BVxxx
-      const match = location.match(/(https:\/\/www\.bilibili\.com\/video\/[A-Za-z0-9]+)/);
-      if (match) {
-        return match[1];
-      }
-    }
-    return url;
+    const { hostname } = new URL(url);
+    return BILIBILI_SHORT_HOSTS.some((host) => hostname === host || hostname.endsWith(`.${host}`));
   } catch {
-    return url;
+    return false;
   }
 }
+
+/**
+ * 将 Bilibili 短链接（b23.tv / bili2233.cn）转换为 bilibili BV 链接
+ * @param url Bilibili 短链接
+ * @returns bilibili.com/video/BV... 链接，如果转换失败则返回原链接
+ */
+export async function convertBilibiliShortUrlToBv(url: string): Promise<string> {
+  let currentUrl = url;
+  // 短链接可能经过多次跳转（如 bili2233.cn -> b23.tv -> bilibili.com）
+  for (let hop = 0; hop < 3; hop++) {
+    let nextUrl: string;
+    try {
+      const res = await axios.head(currentUrl, {
+        maxRedirects: 0,
+        validateStatus: (status) => status >= 300 && status < 400,
+        httpsAgent,
+      });
+      const location = res.headers.location;
+      if (!location) break;
+      nextUrl = new URL(location, currentUrl).toString();
+    } catch {
+      break;
+    }
+    // 提取 BV 链接部分，只保留 https://www.bilibili.com/video/BVxxx
+    const match = nextUrl.match(/bilibili\.com\/video\/([A-Za-z0-9]+)/);
+    if (match) {
+      return `https://www.bilibili.com/video/${match[1]}`;
+    }
+    // 跳转后仍是短链接时继续跟随
+    if (!isBilibiliShortUrl(nextUrl)) break;
+    currentUrl = nextUrl;
+  }
+  return url;
+}
+
+/** @deprecated 请使用 convertBilibiliShortUrlToBv（同时支持 b23.tv 与 bili2233.cn） */
+export const convertB23ToBv = convertBilibiliShortUrlToBv;

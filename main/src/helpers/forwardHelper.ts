@@ -1,4 +1,4 @@
-import { fetchFile, convertB23ToBv } from '../utils/urls';
+import { fetchFile, convertBilibiliShortUrlToBv, isBilibiliShortUrl } from '../utils/urls';
 import { CustomFile } from 'telegram/client/uploads';
 import { base64decode } from 'nodejs-base64';
 import { getLogger } from 'log4js';
@@ -263,9 +263,9 @@ export default {
         if (jumpUrl && !/^https?:\/\//.test(jumpUrl)) {
           jumpUrl = 'https://' + jumpUrl;
         }
-        // 如果是 b23.tv 链接，转换为 BV 链接
-        if (jumpUrl && jumpUrl.includes('b23.tv/')) {
-          jumpUrl = await convertB23ToBv(jumpUrl);
+        // 如果是 Bilibili 短链接（b23.tv / bili2233.cn），转换为 BV 链接
+        if (jumpUrl && isBilibiliShortUrl(jumpUrl)) {
+          jumpUrl = await convertBilibiliShortUrlToBv(jumpUrl);
         }
         if (jumpUrl) {
           return {
@@ -286,7 +286,7 @@ export default {
       }
     }
     let appurl: string;
-    const biliRegex = /(https?:\\?\/\\?\/b23\.tv\\?\/\w*)\??/;
+    const biliRegex = /(https?:\\?\/\\?\/(?:b23\.tv|bili2233\.cn)\\?\/\w*)\??/;
     const zhihuRegex = /(https?:\\?\/\\?\/\w*\.?zhihu\.com\\?\/[^?"=]*)\??/;
     const biliRegex2 = /(https?:\\?\/\\?\/\w*\.?bilibili\.com\\?\/[^?"=]*)\??/;
     const jsonLinkRegex = /{.*"app":"com.tencent.structmsg".*"jumpUrl":"(https?:\\?\/\\?\/[^",]*)".*}/;
@@ -302,6 +302,10 @@ export default {
     else if (jsonAppLinkRegex.test(json))
       appurl = json.match(jsonAppLinkRegex)[1].replace(/\\\//g, '/');
     if (appurl) {
+      // Bilibili 短链接（b23.tv / bili2233.cn）转换为 BV 链接
+      if (isBilibiliShortUrl(appurl)) {
+        appurl = await convertBilibiliShortUrlToBv(appurl);
+      }
       return { type: 'text', text: appurl };
     }
     else {
