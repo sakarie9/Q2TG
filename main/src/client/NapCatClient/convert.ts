@@ -4,12 +4,62 @@ import { file as createTempFileBase, FileResult } from 'tmp-promise';
 import fsP from 'fs/promises';
 import env from '../../models/env';
 import fs from 'fs';
-import { Readable } from 'node:stream';
+import { Readable, PassThrough } from 'node:stream';
+import { fileTypeFromBuffer } from 'file-type';
 
 const createTempFile = (options: Parameters<typeof createTempFileBase>[0] = {}) => createTempFileBase({
   tmpdir: env.CACHE_DIR,
   ...options,
 });
+
+// NapCat/OneBot 按文件后缀推断 MIME，.tmp 会让 QQ 端拿不到可复制的图片文件名，
+// 所以 image 的 Buffer/流写临时文件时要带上真实后缀（gif/png/webp/jpg…）。
+// 探测失败时退回 .tmp，保持和原有行为一致，不给无法识别的格式强行套后缀。
+const IMAGE_POSTFIX_FALLBACK = '.tmp';
+
+const extFromBuffer = async (buf: Buffer): Promise<string> => {
+  const type = await fileTypeFromBuffer(buf).catch(() => undefined);
+  return type?.ext ? `.${type.ext}` : IMAGE_POSTFIX_FALLBACK;
+};
+
+// 流式数据先读一小段探测类型，再通过 PassThrough 回填给下游写入。
+const sniffStreamPrefix = async (stream: Readable, length = 4100): Promise<{ head: Buffer; rest: Readable }> => {
+  const headParts: Buffer[] = [];
+  let headLen = 0;
+  while (headLen < length) {
+    const chunk = await new Promise<Buffer | null>((resolve, reject) => {
+      const onData = (c: Buffer | string) => {
+        cleanup();
+        resolve(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      };
+      const onEnd = () => {
+        cleanup();
+        resolve(null);
+      };
+      const onError = (e: Error) => {
+        cleanup();
+        reject(e);
+      };
+      const cleanup = () => {
+        stream.off('data', onData);
+        stream.off('end', onEnd);
+        stream.off('error', onError);
+      };
+      stream.once('data', onData);
+      stream.once('end', onEnd);
+      stream.once('error', onError);
+    });
+    if (chunk === null) break;
+    headParts.push(chunk);
+    headLen += chunk.length;
+    if (chunk.length === 0) break;
+  }
+  const head = Buffer.concat(headParts);
+  const rest = new PassThrough();
+  rest.write(head);
+  stream.pipe(rest);
+  return { head, rest };
+};
 
 export const messageElemToNapCatSendable = async (elem: SendableElem): Promise<{ elem: SendMessageSegment, tempFiles: FileResult[] }> => {
   const noTmp = (elem: SendMessageSegment) => ({
@@ -36,20 +86,31 @@ export const messageElemToNapCatSendable = async (elem: SendableElem): Promise<{
     case 'record':
     case 'video':
       const tempFiles: FileResult[] = [];
+      // image 需要真实后缀：NapCat/OneBot 按后缀推断 MIME，.tmp 会让 QQ 端
+      // 显示成图片却拿不到可复制的文件名。record/video 保持 .tmp 不动。
+      const isImage = elem.type === 'image';
       if (Buffer.isBuffer(elem.file)) {
-        const file = await createTempFile({ postfix: '.tmp' });
+        const postfix = isImage ? await extFromBuffer(elem.file) : '.tmp';
+        const file = await createTempFile({ postfix });
         tempFiles.push(file);
         await fsP.writeFile(file.path, elem.file);
         elem.file = file.path;
       }
       else if (typeof elem.file === 'object' && 'pipe' in elem.file) {
-        const file = await createTempFile({ postfix: '.tmp' });
+        let source: Readable = elem.file as Readable;
+        let postfix = '.tmp';
+        if (isImage) {
+          const { head, rest } = await sniffStreamPrefix(source);
+          postfix = await extFromBuffer(head);
+          source = rest;
+        }
+        const file = await createTempFile({ postfix });
         tempFiles.push(file);
         await new Promise((resolve, reject) => {
           const writeStream = fs.createWriteStream(file.path);
           writeStream.on('error', reject);
           writeStream.on('finish', resolve);
-          (elem.file as Readable).pipe(writeStream);
+          source.pipe(writeStream);
         });
         elem.file = file.path;
       }
