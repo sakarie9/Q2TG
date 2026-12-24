@@ -1,3 +1,4 @@
+import { MediaTimeoutError, withMediaTimeout } from '../helpers/mediaTimeout';
 import Telegram from '../client/Telegram';
 import { fetchFile, getBigFaceUrl, getImageUrlByMd5, isContainsUrl } from '../utils/urls';
 import { ButtonLike, FileLike } from 'telegram/define';
@@ -802,9 +803,37 @@ export default class ForwardService {
     }
   }
 
-  public async forwardFromTelegram(message: Api.Message, pair: Pair): Promise<Array<QQMessageSent>> {
+  private async downloadMedia(message: Api.Message, outputFile?: string) {
+    let last = 0;
+    return withMediaTimeout('媒体下载连续 120 秒无进度', (refresh, expired) => {
+      const progressCallback = (received: unknown) => {
+        if (Number(received) > last) {
+          last = Number(received);
+          refresh();
+        }
+      };
+      Object.defineProperty(progressCallback, 'isCanceled', { get: expired });
+      return message.downloadMedia({ outputFile, progressCallback });
+    });
+  }
+
+  private async reportForwardError(message: Api.Message, error: unknown, partial = false) {
+    this.log.error('从 TG 到 QQ 的消息转发异常', message.id, error);
+    posthog.capture('从 TG 到 QQ 的消息转发失败', { error });
+    const reason = error instanceof Error ? error.message : String(error || '未知错误');
+    const prefix = partial ? '部分内容已发送，后续转发异常：' : reason.includes('未确认') ? '' : '转发失败：';
     try {
-      const tempFiles: FileResult[] = [];
+      await message.reply({ message: prefix + reason.slice(0, 300), parseMode: false });
+    }
+    catch (e) {
+      this.log.error('无法向 TG 回复转发错误', message.id, e);
+    }
+  }
+
+  public async forwardFromTelegram(message: Api.Message, pair: Pair): Promise<Array<QQMessageSent>> {
+    const tempFiles: FileResult[] = [];
+    const qqMessages: QQMessageSent[] = [];
+    try {
       let chain: (string | SendableElem)[] = [];
       const senderId = Number(message.senderId || message.sender?.id) || pair.tgId;
       this.log.debug('senderId', senderId);
@@ -854,14 +883,14 @@ export default class ForwardService {
 
           chain.push(...await this.qqClient.createSpoilerImageEndpoint({
             type: 'image',
-            file: await message.downloadMedia({}),
+            file: await this.downloadMedia(message),
             asface: !!message.sticker,
           }, messageHeader.substring(0, messageHeader.length - 3), message.message));
 
           brief += '[Spoiler 图片]';
         }
         else {
-          useImage(await message.downloadMedia({}) as Buffer, !!message.sticker, message.sticker ? helper.getStickerBrief(message.sticker) : undefined);
+          useImage(await this.downloadMedia(message) as Buffer, !!message.sticker, message.sticker ? helper.getStickerBrief(message.sticker) : undefined);
           brief += '[图片]';
         }
       }
@@ -876,13 +905,13 @@ export default class ForwardService {
         }
         else if (file.mimeType === 'video/webm' || message.gif) {
           // 把 webm 转换成 gif
-          const convertedPath = await convert.video2gif(message.document.id.toString(16), () => message.downloadMedia({}), file.mimeType === 'video/webm');
+          const convertedPath = await convert.video2gif(message.document.id.toString(16), () => this.downloadMedia(message), file.mimeType === 'video/webm');
           useImage(convertedPath, true, helper.getStickerBrief(file));
         }
         else {
           const temp = await createTempFile();
           tempFiles.push(temp);
-          await message.downloadMedia({ outputFile: temp.path });
+          await this.downloadMedia(message, temp.path);
           chain.push({
             type: 'video',
             file: temp.path,
@@ -898,7 +927,7 @@ export default class ForwardService {
           chain.push(face);
         }
         else {
-          const gifPath = await convert.tgs2gif(message.sticker.id.toString(16), () => message.downloadMedia({}));
+          const gifPath = await convert.tgs2gif(message.sticker.id.toString(16), () => this.downloadMedia(message));
           useImage(gifPath, true, helper.getStickerBrief(message.sticker));
         }
         brief += '[贴纸]';
@@ -906,7 +935,7 @@ export default class ForwardService {
       else if (message.voice) {
         const temp = await createTempFile();
         tempFiles.push(temp);
-        await message.downloadMedia({ outputFile: temp.path });
+        await this.downloadMedia(message, temp.path);
         chain.push({
           type: 'record',
           file: temp.path,
@@ -950,25 +979,15 @@ export default class ForwardService {
           useText('\n');
           const file = await createTempFile();
           tempFiles.push(file);
-          useText('文件正在上传中…');
+          await this.downloadMedia(message, file.path);
+          const name = fileNameAttribute?.fileName || 'file';
           if ('gid' in pair.qq) {
-            await message.downloadMedia({ outputFile: file.path });
-            pair.qq.fs.upload(file.path, '/',
-              fileNameAttribute ? fileNameAttribute.fileName : 'file')
-              .catch(err => {
-                message.reply({ message: `上传失败：\n${err.message}` });
-                posthog.capture('上传群文件失败', { error: err });
-              })
-              .finally(() => file.cleanup());
+            await pair.qq.fs.upload(file.path, '/', name);
           }
           else {
-            await message.downloadMedia({ outputFile: file.path });
-            pair.qq.sendFile(file.path, fileNameAttribute ? fileNameAttribute.fileName : 'file')
-              .catch(err => {
-                message.reply({ message: `上传失败：\n${err.message}` });
-                posthog.capture('上传好友文件失败', { error: err });
-              });
+            await pair.qq.sendFile(file.path, name);
           }
+          useText('文件已上传');
         }
         brief += '[文件]';
         if (env.DISABLE_FILE_UPLOAD_TIP) {
@@ -1110,7 +1129,6 @@ export default class ForwardService {
           chainableElements.unshift(messageHeader);
         }
       }
-      const qqMessages = [] as Array<QQMessageSent>;
       if (chainableElements.length) {
         let messageToSend: Sendable = chainableElements;
         qqMessages.push({
@@ -1128,25 +1146,21 @@ export default class ForwardService {
           });
         }
       }
-      tempFiles.forEach(it => it.cleanup());
       return qqMessages;
     }
     catch (e) {
-      this.log.error('从 TG 到 QQ 的消息转发失败', e);
-      posthog.capture('从 TG 到 QQ 的消息转发失败', { error: e });
-      try {
-        await message.reply({
-          message: `<i>转发失败：${e.message}</i>`,
-        });
-      }
-      catch {
-      }
+      await this.reportForwardError(message, e, qqMessages.length > 0);
+      return qqMessages;
+    }
+    finally {
+      await Promise.allSettled(tempFiles.map(file => file.cleanup()));
     }
   }
 
   public async forwardFromTelegramMediaGroup(messages: Api.Message[], pair: Pair): Promise<Array<QQMessageSent>> {
+    if (!messages.length) return [];
+    let sending = false;
     try {
-      if (!messages.length) return [];
       const sortedMessages = [...messages].sort((a, b) => a.id - b.id);
       const firstMessage = sortedMessages[0];
 
@@ -1181,7 +1195,7 @@ export default class ForwardService {
         if (mediaMessage.photo instanceof Api.Photo || IMAGE_MIMES.includes(mediaMessage.document?.mimeType)) {
           chain.push({
             type: 'image',
-            file: await mediaMessage.downloadMedia({}) as Buffer,
+            file: await this.downloadMedia(mediaMessage) as Buffer,
             asface: !!mediaMessage.sticker,
             brief: mediaMessage.sticker ? helper.getStickerBrief(mediaMessage.sticker) : undefined,
           });
@@ -1258,6 +1272,7 @@ export default class ForwardService {
         }
       }
 
+      sending = true;
       const sent = await pair.qq.sendMsg(chain, source);
       return [{
         ...sent,
@@ -1266,6 +1281,11 @@ export default class ForwardService {
       }];
     }
     catch (e) {
+      // 发出后丢失回执时逐条重发可能导致重复消息。
+      if (sending || e instanceof MediaTimeoutError) {
+        await this.reportForwardError(messages[0], e);
+        return [];
+      }
       this.log.error('从 TG 媒体组到 QQ 的消息转发失败，回退到逐条转发', e);
       posthog.capture('从 TG 媒体组到 QQ 的消息转发失败', { error: e });
       const qqMessages = [] as Array<QQMessageSent>;

@@ -15,6 +15,12 @@ export class NapCatClient extends QQClient {
     super(id);
     this.logger = getLogger(`NapCatClient - ${id}`);
     this.ws = new ReconnectingWebSocket(wsUrl);
+    this.ws.onclose = () => {
+      for (const pending of this.echoMap.values()) {
+        pending.reject(new Error('QQ 协议端连接中断，发送结果未确认，请先检查 QQ'));
+      }
+      this.echoMap.clear();
+    };
     this.ws.onmessage = (e) => this.handleWebSocketMessage(e.data);
   }
 
@@ -69,12 +75,26 @@ export class NapCatClient extends QQClient {
   private echoSeq = 0;
 
   public async callApi<T extends keyof WSSendReturn>(action: T, params?: WSSendParam[T]): Promise<WSSendReturn[T]> {
-    return new Promise<WSSendReturn[T]>((resolve, reject) => {
-      const echo = `${new Date().getTime()}-${this.echoSeq++}-${random.int(100000, 999999)}`;
-      this.echoMap.set(echo, { resolve, reject });
-      this.ws.send(JSON.stringify({ action, params, echo }));
-      this.logger.debug('send', JSON.stringify({ action, params, echo }));
-    });
+    if (this.ws.readyState !== 1) throw new Error('QQ 协议端未连接，请稍后重试');
+    const echo = `${Date.now()}-${this.echoSeq++}-${random.int(100000, 999999)}`;
+    const timeout = action === 'get_msg' ? 5000 : action.startsWith('upload_') ? 300000 : 60000;
+    let timer: ReturnType<typeof setTimeout>;
+    try {
+      return await new Promise<WSSendReturn[T]>((resolve, reject) => {
+        timer = setTimeout(() => {
+          this.logger.warn('OneBot 回执超时', action, echo);
+          reject(new Error('QQ 协议端响应超时，发送结果未确认，请先检查 QQ'));
+        }, timeout);
+        this.echoMap.set(echo, { resolve, reject });
+        const request = JSON.stringify({ action, params, echo });
+        this.ws.send(request);
+        this.logger.debug('send', request);
+      });
+    }
+    finally {
+      clearTimeout(timer);
+      this.echoMap.delete(echo);
+    }
   }
 
   private async handleWebSocketMessage(message: string) {
@@ -88,7 +108,7 @@ export class NapCatClient extends QQClient {
         promise.resolve(data.data);
       }
       else {
-        promise.reject(data.message);
+        promise.reject(new Error(data.message || (data as any).wording || `OneBot 请求失败，错误码 ${(data as any).retcode ?? '未知'}`));
       }
       return;
     }

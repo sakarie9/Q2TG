@@ -1,3 +1,4 @@
+import { withMediaTimeout } from './mediaTimeout';
 import fs from 'fs';
 import path from 'path';
 import sharp from 'sharp';
@@ -20,6 +21,19 @@ const cachedConvert = async (key: string, convert: (outputPath: string) => Promi
   return convertedPath;
 };
 
+// 转换尚未完成或已超时的文件不能作为缓存命中。
+const convertGif = async (target: string, run: (output: string) => Promise<unknown>) => {
+  const temp = await createTempFile({ tmpdir: CACHE_PATH, postfix: '.gif' });
+  try {
+    await withMediaTimeout('GIF 转换超时（120 秒）', () => run(temp.path));
+    if (!(await fsP.stat(temp.path)).size) throw new Error('GIF 转换结果为空');
+    await fsP.rename(temp.path, target);
+  }
+  finally {
+    await temp.cleanup();
+  }
+};
+
 const convert = {
   cached: cachedConvert,
   cachedBuffer: (key: string, buf: () => Promise<Buffer | Uint8Array | string>) =>
@@ -33,17 +47,30 @@ const convert = {
     }),
   video2gif: (key: string, webmData: () => Promise<Buffer | Uint8Array | string>, webm = false) =>
     cachedConvert(key + '.gif', async (convertedPath) => {
+      const data = await webmData();
       const temp = await createTempFile();
-      await fsP.writeFile(temp.path, await webmData());
-      await convertWithFfmpeg(temp.path, convertedPath, 'gif', webm ? 'libvpx-vp9' : undefined);
-      await temp.cleanup();
+      try {
+        await fsP.writeFile(temp.path, data);
+        await convertGif(convertedPath, output =>
+          convertWithFfmpeg(temp.path, output, 'gif', webm ? 'libvpx-vp9' : undefined));
+      }
+      finally {
+        await temp.cleanup();
+      }
     }),
   tgs2gif: (key: string, tgsData: () => Promise<Buffer | Uint8Array | string>) =>
     cachedConvert(key + '.gif', async (convertedPath) => {
-      const tempTgsPath = path.join(CACHE_PATH, key);
-      await fsP.writeFile(tempTgsPath, await tgsData());
-      await tgsToGif(tempTgsPath);
-      await fsP.rm(tempTgsPath);
+      const data = await tgsData();
+      await convertGif(convertedPath, async output => {
+        const input = output.slice(0, -4);
+        try {
+          await fsP.writeFile(input, data);
+          await tgsToGif(input);
+        }
+        finally {
+          await fsP.rm(input, { force: true });
+        }
+      });
     }),
   webp: (key: string, imageData: () => Promise<Buffer | Uint8Array | string>) =>
     cachedConvert(key + '.webp', async (convertedPath) => {

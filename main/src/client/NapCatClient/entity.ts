@@ -97,30 +97,33 @@ export abstract class NapCatEntity implements QQEntity {
     });
 
     const tmpFiles: FileResult[] = [];
-    const message = await Promise.all(content.map(async it => {
-      const { elem, tempFiles } = await messageElemToNapCatSendable(it as SendableElem);
-      tmpFiles.push(...tempFiles);
-      return elem;
-    }));
-    if (source) {
-      // 优先使用真实的 msg_seq 构建引用回复：NapCat 重启后 msg_id 的短 ID 映射会丢失，
-      // 只带 id 的 reply 段会被 NapCat 直接丢弃（在 QQ 端看不到引用）。
-      // seq 是服务端持久有效的，NapCat 会通过 seq 重新拉取原消息。
-      // rand 里的 msg_seq 来自收到的消息事件，或发送成功后 fetchRealSeq 的补充查询；
-      // 升级前入库、没有 msg_seq 的旧消息只能退回只带 id 的旧行为。
-      const realSeq = Number(source.rand) || 0;
-      message.unshift({
-        type: 'reply',
-        data: {
-          id: source.seq.toString(),
-          ...(realSeq ? { seq: realSeq } : {}),
-        },
-      } as unknown as SendMessageSegment);
-    }
+    try {
+      const message = await Promise.all(content.map(async it => {
+        const { elem, tempFiles } = await messageElemToNapCatSendable(it as SendableElem);
+        tmpFiles.push(...tempFiles);
+        return elem;
+      }));
+      if (source) {
+        // 优先使用真实的 msg_seq 构建引用回复：NapCat 重启后 msg_id 的短 ID 映射会丢失，
+        // 只带 id 的 reply 段会被 NapCat 直接丢弃（在 QQ 端看不到引用）。
+        // seq 是服务端持久有效的，NapCat 会通过 seq 重新拉取原消息。
+        // rand 里的 msg_seq 来自收到的消息事件，或发送成功后 fetchRealSeq 的补充查询；
+        // 升级前入库、没有 msg_seq 的旧消息只能退回只带 id 的旧行为。
+        const realSeq = Number(source.rand) || 0;
+        message.unshift({
+          type: 'reply',
+          data: {
+            id: source.seq.toString(),
+            ...(realSeq ? { seq: realSeq } : {}),
+          },
+        } as unknown as SendMessageSegment);
+      }
 
-    const ret = await this.sendMsgImpl(message, isSpoiler ? createSpoilerExtra(content) : {});
-    tmpFiles.forEach(it => it.cleanup());
-    return ret;
+      return await this.sendMsgImpl(message, isSpoiler ? createSpoilerExtra(content) : {});
+    }
+    finally {
+      await Promise.allSettled(tmpFiles.map(file => file.cleanup()));
+    }
   }
 
   // 文件会被下载，返回的是绝对路径
@@ -146,6 +149,7 @@ abstract class NapCatUser extends NapCatEntity implements QQUser {
       // @ts-ignore 库的问题
       message,
     });
+    if (data?.message_id == null) throw new Error('未收到消息 ID，发送结果未确认，请先检查 QQ');
     return {
       message_id: data.message_id.toString(),
       seq: data.message_id,
@@ -270,6 +274,7 @@ export class NapCatGroup extends NapCatEntity implements Group {
       // @ts-ignore 库的问题
       message,
     });
+    if (data?.message_id == null) throw new Error('未收到消息 ID，发送结果未确认，请先检查 QQ');
     return {
       message_id: data.message_id.toString(),
       seq: data.message_id,
